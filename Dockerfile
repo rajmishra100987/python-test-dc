@@ -23,8 +23,7 @@ RUN pip install --upgrade pip && \
 # Baaki code copy karo
 COPY server.py .
 
-# Tasks persistence ke liye volume mount point
-VOLUME ["/app"]
+
 
 # Flask default port
 ENV PORT=3000
