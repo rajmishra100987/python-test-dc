@@ -1,3 +1,0 @@
-flask
-fbchat-muqit
-requests
