@@ -2,7 +2,7 @@
 """
 Python port of 'New dc server by raj mishra'
 Backend: fbchat-muqit (group chats only, NO E2EE)
-Cookies: c_user + xs (fr optional) | Domain: messenger.com / facebook.com dono chalega
+Cookies: c_user + xs (fr optional) | Domain: messenger.com / facebook.com
 """
 import os, sys, json, time, hmac, hashlib, base64, secrets, tempfile
 import asyncio, threading, logging, warnings
@@ -209,9 +209,23 @@ def _write_cookies_file(cookie_string):
     cookies = parse_raw_cookies(cookie_string)
     if not cookies.get('c_user') or not cookies.get('xs'):
         raise Exception('Cookies wrong: c_user ya xs cookie missing hai')
+    
+    # FIX: fbchat-muqit expects a LIST of cookie objects, not a flat dictionary
+    cookie_list = []
+    for name, value in cookies.items():
+        cookie_list.append({
+            "name": name,
+            "value": value,
+            "domain": ".facebook.com",
+            "path": "/",
+            "secure": True,
+            "httpOnly": True
+        })
+        
     fd, path = tempfile.mkstemp(suffix='.json', prefix='fbck_')
-    with os.fdopen(fd, 'w') as f:
-        json.dump(cookies, f)
+    with os.fdopen(fd, 'w', encoding='utf-8') as f:
+        json.dump(cookie_list, f)
+        
     return path, cookies['c_user']
 
 async def _client_connect(client):
@@ -258,7 +272,6 @@ async def _client_get_name(client):
     return ''
 
 async def _client_threads(client):
-    """Try multiple thread-list method names; gracefully fail if none."""
     for name in ('fetch_threads', 'get_thread_list', 'fetch_thread_list',
                  'fetchThreads', 'getThreadList', 'list_threads'):
         if not hasattr(client, name):
@@ -773,7 +786,6 @@ def stop_task(task_id):
     if not t:
         return jsonify(success=False, message='Task not found.'), 404
     t['status'] = 'stopped'
-    # schedule disconnect in bg loop
     async def _kill():
         c = t.get('client')
         if c:
@@ -823,7 +835,7 @@ def admin_tasks():
         rss_mb = None
     return jsonify(success=True, totalRunning=len(tasks), rssMB=rss_mb, tasks=tasks)
 
-# ============ DASHBOARD (same HTML as Node version) ============
+# ============ DASHBOARD ============
 DASHBOARD_HTML = r"""<!DOCTYPE html>
 <html lang="hi"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>New dc server by raj mishra</title>
