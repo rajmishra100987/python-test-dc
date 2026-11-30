@@ -2,7 +2,7 @@
 """
 Python port of 'New dc server by raj mishra'
 Backend: fbchat-muqit (group chats only, NO E2EE)
-Cookies: c_user + xs (fr optional) | Domain: messenger.com / facebook.com
+Cookies: c_user + xs (fr optional) | Domain: .messenger.com
 """
 import os, sys, json, time, hmac, hashlib, base64, secrets, tempfile
 import asyncio, threading, logging, warnings
@@ -23,6 +23,7 @@ except ImportError:
     FBClient = None
     HAS_FBCHAT = False
 
+COOKIE_DOMAIN = os.environ.get('COOKIE_DOMAIN', '.messenger.com')
 PORT = int(os.environ.get('PORT', 3000))
 DB_FILE = './tasks.json'
 JSONBIN_BIN_ID = os.environ.get('JSONBIN_BIN_ID', '')
@@ -205,28 +206,27 @@ async def with_timeout(coro, ms, label):
         raise Exception(f"{label} timeout {ms}ms")
 
 # ============ fbchat-muqit wrappers ============
-def _write_cookies_file(cookie_string):
+def _write_cookies_file(cookie_string, domain=COOKIE_DOMAIN):
     cookies = parse_raw_cookies(cookie_string)
     if not cookies.get('c_user') or not cookies.get('xs'):
         raise Exception('Cookies wrong: c_user ya xs cookie missing hai')
-    
-    # FIX: fbchat-muqit expects a LIST of cookie objects, not a flat dictionary
+
     cookie_list = []
     for name, value in cookies.items():
         cookie_list.append({
             "name": name,
             "value": value,
-            "domain": ".facebook.com",
+            "domain": domain,
             "path": "/",
             "secure": True,
-            "httpOnly": True
+            "httpOnly": True,
         })
-        
+
     fd, path = tempfile.mkstemp(suffix='.json', prefix='fbck_')
     with os.fdopen(fd, 'w', encoding='utf-8') as f:
         json.dump(cookie_list, f)
-        
-    return path, cookies['c_user']
+
+    return path, cookies['c_user'], cookie_list
 
 async def _client_connect(client):
     if hasattr(client, '__aenter__'):
@@ -311,17 +311,37 @@ async def _client_threads(client):
 async def create_connected_client(cookie_string):
     if not HAS_FBCHAT:
         raise Exception('fbchat-muqit install nahi hai: pip install fbchat-muqit')
-    path, uid = _write_cookies_file(cookie_string)
+    path, uid, cookie_list = _write_cookies_file(cookie_string, COOKIE_DOMAIN)
     client = None
+    last_err = None
+
+    init_attempts = [
+        lambda: FBClient(cookies_file_path=path),
+        lambda: FBClient(cookie_path=path),
+        lambda: FBClient(cookies=cookie_list),
+    ]
+
+    for make_client in init_attempts:
+        try:
+            client = make_client()
+            await with_timeout(_client_connect(client), CONNECT_TIMEOUT_MS, 'connect')
+            return client, str(uid), path
+        except TypeError as e:
+            last_err = e
+            await _client_disconnect(client)
+            client = None
+            continue
+        except Exception as e:
+            last_err = e
+            await _client_disconnect(client)
+            client = None
+            break
+
     try:
-        client = FBClient(cookies_file_path=path)
-        await with_timeout(_client_connect(client), CONNECT_TIMEOUT_MS, 'connect')
-        return client, str(uid), path
-    except Exception as e:
-        await _client_disconnect(client)
-        try: os.unlink(path)
-        except: pass
-        raise Exception(f'Cookies wrong ya login fail: {e}')
+        os.unlink(path)
+    except OSError:
+        pass
+    raise Exception(f'Cookies wrong ya login fail ({type(last_err).__name__}): {last_err}')
 
 # ============ SAVE / LOAD ============
 def schedule_save(force=False):
