@@ -163,6 +163,19 @@ function parseRawCookies(cookieString) {
     return cookies;
 }
 
+function buildAppStateFromCookieString(rawCookieString) {
+    const parsed = parseRawCookies(rawCookieString);
+    return Object.entries(parsed).map(([key, value]) => ({
+        key,
+        value,
+        domain: 'facebook.com',
+        path: '/',
+        hostOnly: false,
+        creation: new Date().toISOString(),
+        lastAccessed: new Date().toISOString()
+    }));
+}
+
 function extractUidFromCookies(rawCookieString) {
     const parsed = parseRawCookies(rawCookieString);
     return parsed.c_user || parsed.uid || null;
@@ -253,8 +266,8 @@ function cleanupTaskMemory(taskId) {
     activeTasks.delete(taskId);
 }
 
-// Wonfca Promise & Callback Login Wrapper
-function callLogin(rawCookieString) {
+// Single login payload runner supporting both callback and Promise
+function invokeLoginWithPayload(payload) {
     return new Promise((resolve, reject) => {
         let settled = false;
         const doneResolve = (val) => {
@@ -271,7 +284,7 @@ function callLogin(rawCookieString) {
         };
 
         try {
-            const ret = loginFn({ Cookie: rawCookieString }, (err, api) => {
+            const ret = loginFn(payload, (err, api) => {
                 if (err) return doneReject(err);
                 if (api) return doneResolve(api);
                 return doneReject(new Error('Client instance returned empty'));
@@ -284,6 +297,28 @@ function callLogin(rawCookieString) {
             doneReject(e);
         }
     });
+}
+
+// Try raw Cookie string first, then fallback to appState array
+async function callLogin(rawCookieString) {
+    const errors = [];
+
+    try {
+        return await invokeLoginWithPayload({ Cookie: rawCookieString });
+    } catch (errRaw) {
+        errors.push(`Cookie: ${errRaw.message}`);
+    }
+
+    const appStateArr = buildAppStateFromCookieString(rawCookieString);
+    if (appStateArr.length > 0) {
+        try {
+            return await invokeLoginWithPayload({ appState: appStateArr });
+        } catch (errAppState) {
+            errors.push(`appState: ${errAppState.message}`);
+        }
+    }
+
+    throw new Error(errors.join(' | '));
 }
 
 // Wonfca Promise wrapper for Thread List
