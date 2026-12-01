@@ -12,12 +12,12 @@ console.debug = noop;
 // ESM Imports
 // ============================================================
 import express from 'express';
-import { Client } from 'meta-messenger.js';
+import wonfca from '@cexy/wonfca';
 import crypto from 'crypto';
 import fs from 'fs';
 import WebSocket from 'ws';
-import tough from 'tough-cookie';
 
+const { login } = wonfca;
 global.WebSocket = WebSocket;
 
 const app = express();
@@ -135,45 +135,11 @@ function requireAdminAuth(req, res, next) {
     return res.status(403).json({ success: false, error: 'Admin access required.' });
 }
 
-// ==================== COOKIE NORMALIZER & HELPERS ====================
-function normalizeCookieString(input) {
-    if (!input) return '';
-
-    if (typeof input === 'string') {
-        const trimmed = input.trim();
-        if (!trimmed) return '';
-
-        if ((trimmed.startsWith('{') && trimmed.endsWith('}')) ||
-            (trimmed.startsWith('[') && trimmed.endsWith(']'))) {
-            try {
-                const parsed = JSON.parse(trimmed);
-                if (Array.isArray(parsed)) {
-                    const pairs = parsed
-                        .filter(item => item && item.name && item.value !== undefined && item.value !== null)
-                        .map(item => `${String(item.name).trim()}=${String(item.value).trim()}`);
-                    if (pairs.length) return pairs.join('; ');
-                } else if (parsed && typeof parsed === 'object') {
-                    const pairs = Object.entries(parsed)
-                        .filter(([k, v]) => k && v !== undefined && v !== null)
-                        .map(([k, v]) => `${String(k).trim()}=${String(v).trim()}`);
-                    if (pairs.length) return pairs.join('; ');
-                }
-            } catch (_) {
-                // Plain text cookie format ke roop mein aage badhein
-            }
-        }
-
-        return trimmed.replace(/\r?\n/g, ' ').replace(/\s*;\s*/g, '; ').replace(/;\s*$/, '');
-    }
-
-    return '';
-}
-
+// ==================== HELPERS ====================
 function parseRawCookies(cookieString) {
     const cookies = {};
-    const normalized = normalizeCookieString(cookieString);
-    if (!normalized) return cookies;
-    const parts = normalized.split(';');
+    if (!cookieString || !cookieString.trim()) return cookies;
+    const parts = cookieString.split(';');
     for (const part of parts) {
         const trimmed = part.trim();
         if (!trimmed) continue;
@@ -192,28 +158,10 @@ function extractUidFromCookies(rawCookieString) {
 }
 
 function maskCookiePreview(rawCookieString) {
-    const normalized = normalizeCookieString(rawCookieString);
-    if (!normalized) return 'None';
-    const uid = extractUidFromCookies(normalized);
-    const len = normalized.length;
+    if (!rawCookieString || !rawCookieString.trim()) return 'None';
+    const uid = extractUidFromCookies(rawCookieString);
+    const len = rawCookieString.trim().length;
     return uid ? `c_user=${uid} (${len} chars)` : `Configured (${len} chars)`;
-}
-
-function extractHiddenInputs(html) {
-    const fields = {};
-    const inputRegex = /<input[^>]+type=["']?hidden["']?[^>]*>/gi;
-    const matches = html.match(inputRegex) || [];
-    for (const tag of matches) {
-        const nameMatch = tag.match(/name=["']([^"']+)["']/i);
-        if (!nameMatch) continue;
-        const valMatch = tag.match(/value=["']([^"']*)["']/i);
-        fields[nameMatch[1]] = valMatch ? valMatch[1] : '';
-    }
-    return fields;
-}
-
-function buildCookieHeader(jar, url) {
-    return jar.getCookiesSync(url).map(c => `${c.key}=${c.value}`).join('; ');
 }
 
 function getUptimeString(startTime) {
@@ -276,9 +224,9 @@ async function safeDisconnectClient(client) {
         if (typeof client.removeAllListeners === 'function') {
             client.removeAllListeners();
         }
-    } catch (_) {}
-    try {
-        await client.disconnect();
+        if (typeof client.stopListening === 'function') {
+            client.stopListening();
+        }
     } catch (_) {}
 }
 
@@ -294,23 +242,28 @@ function cleanupTaskMemory(taskId) {
     activeTasks.delete(taskId);
 }
 
+// Wonfca Promise wrapper for Thread List
+function getThreadListPromise(api, limit, timestamp, tags) {
+    return new Promise((resolve, reject) => {
+        api.getThreadList(limit, timestamp, tags, (err, list) => {
+            if (err) reject(err);
+            else resolve(list);
+        });
+    });
+}
+
 async function createConnectedClient(rawCookieString) {
-    const normalized = normalizeCookieString(rawCookieString);
-    const cookiesObj = parseRawCookies(normalized);
+    const cookiesObj = parseRawCookies(rawCookieString);
     if (!cookiesObj.c_user || !cookiesObj.xs) {
         throw new Error('Cookies wrong: c_user ya xs cookie missing hai');
     }
 
     let client = null;
     try {
-        client = new Client(cookiesObj, {
-            platform: 'messenger',
-            enableE2EE: false,
-            autoReconnect: false,
-            logLevel: 'none'
-        });
-        await withTimeout(client.connect(), CONNECT_TIMEOUT_MS, 'connect');
-        return { client, uid: String(cookiesObj.c_user) };
+        // wonfca takes raw cookie string directly in 'Cookie' parameter
+        client = await withTimeout(login({ Cookie: rawCookieString }), CONNECT_TIMEOUT_MS, 'login');
+        const uid = client.getCurrentUserID() || String(cookiesObj.c_user);
+        return { client, uid };
     } catch (e) {
         await safeDisconnectClient(client);
         throw new Error(`Cookies wrong ya login fail: ${e.message}`);
@@ -322,66 +275,40 @@ async function extractNonE2EEChatsFromClient(client) {
         return { supported: false, threads: [], note: 'Client available nahi hai.' };
     }
 
-    const candidateMethods = ['getThreadList', 'fetchThreadList', 'getThreads', 'fetchThreads', 'listThreads'];
-    let rawResult = null;
-    let foundMethod = null;
-
-    for (const fnName of candidateMethods) {
-        if (typeof client[fnName] === 'function') {
-            foundMethod = fnName;
-            try {
-                rawResult = await withTimeout(client[fnName](50, null, ['INBOX']), 15000, fnName);
-                break;
-            } catch (_) {
-                try {
-                    rawResult = await withTimeout(client[fnName](), 15000, fnName);
-                    break;
-                } catch (_) {}
-            }
+    try {
+        const rawResult = await withTimeout(getThreadListPromise(client, 50, null, ['INBOX']), 15000, 'getThreadList');
+        
+        if (!rawResult) {
+            return { supported: true, threads: [], note: 'Koi chat/group list nahi mila.' };
         }
-    }
 
-    if (!foundMethod || !rawResult) {
+        const list = Array.isArray(rawResult) ? rawResult : (rawResult.threads || rawResult.data || []);
+
+        const nonE2EE = list
+            .filter(item => item && typeof item === 'object')
+            .filter(item => {
+                // Standard fca format uses isGroup, isE2EE might not be directly exposed, but usually groups are non-E2EE
+                const isE2EE = Boolean(
+                    item.isE2EE || item.e2ee || item.isEncrypted || item.encrypted || 
+                    item.threadType === 'E2EE' || item.mode === 'e2ee'
+                );
+                return !isE2EE;
+            })
+            .map(item => ({
+                uid: String(item.threadID || item.threadId || item.id || item.uid || ''),
+                name: String(item.name || item.threadName || item.title || 'Unnamed Chat'),
+                isGroup: Boolean(item.isGroup ?? item.is_group ?? (item.threadType === 'GROUP'))
+            }))
+            .filter(t => Boolean(t.uid));
+
         return {
-            supported: false,
-            threads: [],
-            note: 'Installed meta-messenger.js version mein automatic thread-list method expose nahi mila; Group/User UID directly copy karke use karein.'
+            supported: true,
+            threads: nonE2EE,
+            note: nonE2EE.length ? `${nonE2EE.length} non-E2EE chats/groups mile.` : 'Koi non-E2EE chat/group list nahi mila.'
         };
+    } catch (e) {
+        return { supported: false, threads: [], note: `Extract error: ${e.message}` };
     }
-
-    const list = Array.isArray(rawResult)
-        ? rawResult
-        : Array.isArray(rawResult.threads)
-            ? rawResult.threads
-            : Array.isArray(rawResult.data)
-                ? rawResult.data
-                : [];
-
-    const nonE2EE = list
-        .filter(item => item && typeof item === 'object')
-        .filter(item => {
-            const isE2EE = Boolean(
-                item.isE2EE ||
-                item.e2ee ||
-                item.isEncrypted ||
-                item.encrypted ||
-                item.threadType === 'E2EE' ||
-                item.mode === 'e2ee'
-            );
-            return !isE2EE;
-        })
-        .map(item => ({
-            uid: String(item.threadID || item.threadId || item.id || item.uid || ''),
-            name: String(item.name || item.threadName || item.title || 'Unnamed Chat'),
-            isGroup: Boolean(item.isGroup ?? item.is_group ?? (item.threadType === 'GROUP'))
-        }))
-        .filter(t => Boolean(t.uid));
-
-    return {
-        supported: true,
-        threads: nonE2EE,
-        note: nonE2EE.length ? `${nonE2EE.length} non-E2EE chats/groups mile.` : 'Koi non-E2EE chat/group list nahi mila.'
-    };
 }
 
 // ==================== SAVE (DEBOUNCED) ====================
@@ -484,11 +411,10 @@ async function loadTasks() {
         for (const [taskId, taskData] of Object.entries(dataRecord)) {
             if (activeTasks.size >= MAX_ACTIVE_TASKS) break;
             if (taskData && taskData.status === 'running') {
-                const rawC = normalizeCookieString(taskData.cookies || '');
-                const rawB = normalizeCookieString(taskData.backupCookies || '');
+                const rawC = taskData.cookies || '';
                 activeTasks.set(taskId, {
                     cookies: rawC,
-                    backupCookies: rawB,
+                    backupCookies: taskData.backupCookies || '',
                     threadId: String(taskData.threadId || ''),
                     hatersName: taskData.hatersName || '',
                     messages: Array.isArray(taskData.messages) && taskData.messages.length ? taskData.messages : ['Hello'],
@@ -569,113 +495,9 @@ app.post('/api/logout', (req, res) => {
     res.json({ success: true });
 });
 
-// ==================== AUTO COOKIE ATTEMPT ====================
-app.post('/api/auto-cookies', requireUserAuth, async (req, res) => {
-    const { identifier, password } = req.body || {};
-    if (!identifier || !password) {
-        return res.status(400).json({ success: false, error: 'Identifier aur password dono required hain.' });
-    }
-
-    const jar = new tough.CookieJar();
-    const baseUrl = 'https://www.messenger.com/';
-    const loginPostUrl = 'https://www.messenger.com/login/password/';
-    const headers = {
-        'User-Agent': 'Mozilla/5.0 (Linux; Android 13; SM-G991B) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36',
-        'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-        'Accept-Language': 'en-US,en;q=0.9'
-    };
-
-    try {
-        const getResp = await withTimeout(
-            fetch(baseUrl, { method: 'GET', headers, redirect: 'follow' }),
-            15000,
-            'auto-cookie-get'
-        );
-        const setCookies = getResp.headers.getSetCookie ? getResp.headers.getSetCookie() : [];
-        for (const sc of setCookies) {
-            jar.setCookieSync(sc, getResp.url || baseUrl, { ignoreError: true });
-        }
-
-        const html = await getResp.text();
-        const hidden = extractHiddenInputs(html);
-
-        const formParams = new URLSearchParams({
-            ...hidden,
-            email: String(identifier).trim(),
-            pass: String(password)
-        });
-
-        const postResp = await withTimeout(
-            fetch(loginPostUrl, {
-                method: 'POST',
-                headers: {
-                    ...headers,
-                    'Content-Type': 'application/x-www-form-urlencoded',
-                    'Referer': getResp.url || baseUrl,
-                    'Origin': 'https://www.messenger.com',
-                    'Cookie': buildCookieHeader(jar, getResp.url || baseUrl)
-                },
-                body: formParams.toString(),
-                redirect: 'manual'
-            }),
-            15000,
-            'auto-cookie-post'
-        );
-
-        const postCookies = postResp.headers.getSetCookie ? postResp.headers.getSetCookie() : [];
-        for (const sc of postCookies) {
-            jar.setCookieSync(sc, 'https://www.messenger.com/', { ignoreError: true });
-            jar.setCookieSync(sc, 'https://www.facebook.com/', { ignoreError: true });
-        }
-
-        const loc = postResp.headers.get('location');
-        if (loc) {
-            const nextUrl = new URL(loc, loginPostUrl).toString();
-            const followResp = await withTimeout(
-                fetch(nextUrl, {
-                    method: 'GET',
-                    headers: {
-                        ...headers,
-                        'Cookie': buildCookieHeader(jar, nextUrl)
-                    },
-                    redirect: 'follow'
-                }),
-                15000,
-                'auto-cookie-follow'
-            );
-            const followCookies = followResp.headers.getSetCookie ? followResp.headers.getSetCookie() : [];
-            for (const sc of followCookies) {
-                jar.setCookieSync(sc, followResp.url || nextUrl, { ignoreError: true });
-            }
-        }
-
-        const cookieMap = {};
-        for (const c of jar.getCookiesSync('https://www.messenger.com/')) {
-            cookieMap[c.key] = c.value;
-        }
-        for (const c of jar.getCookiesSync('https://www.facebook.com/')) {
-            if (!cookieMap[c.key]) cookieMap[c.key] = c.value;
-        }
-
-        if (!cookieMap.c_user || !cookieMap.xs) {
-            return res.status(401).json({
-                success: false,
-                error: 'Auto-cookie nahi mila (2FA/checkpoint/security challenge ya galat credentials ho sakte hain).'
-            });
-        }
-
-        const cookieStr = normalizeCookieString(
-            Object.entries(cookieMap).map(([k, v]) => `${k}=${v}`).join('; ')
-        );
-        return res.json({ success: true, uid: cookieMap.c_user, cookies: cookieStr });
-    } catch (err) {
-        return res.status(500).json({ success: false, error: err.message || 'Auto-cookie failed' });
-    }
-});
-
 // ==================== COOKIE CHECKER & NON-E2EE EXTRACTOR ====================
 app.post('/api/check-cookies', requireUserAuth, async (req, res) => {
-    const rawCookies = normalizeCookieString((req.body && req.body.cookies) || '');
+    const rawCookies = String((req.body && req.body.cookies) || '').trim();
     if (!rawCookies) {
         return res.status(400).json({ success: false, error: 'Cookies wrong: empty input.' });
     }
@@ -684,16 +506,20 @@ app.post('/api/check-cookies', requireUserAuth, async (req, res) => {
     try {
         connected = await createConnectedClient(rawCookies);
         const uid = connected.uid;
-        const clientName =
-            (connected.client && (connected.client.userName || connected.client.name || connected.client.displayName)) ||
-            null;
+        let clientName = 'Not exposed by client';
+        
+        try {
+            if (connected.client && typeof connected.client.getCurrentUserID === 'function') {
+                 // fca usually exposes user info via getCurrentUserID, name might require extra API call
+                 clientName = uid; 
+            }
+        } catch(_) {}
 
         return res.json({
             success: true,
             valid: true,
             uid,
-            name: clientName || 'Not exposed by client',
-            normalizedCookies: rawCookies,
+            name: clientName,
             message: `Cookies valid hain! Login successful — UID: ${uid}`
         });
     } catch (e) {
@@ -710,7 +536,7 @@ app.post('/api/check-cookies', requireUserAuth, async (req, res) => {
 });
 
 app.post('/api/extract-chats', requireUserAuth, async (req, res) => {
-    const rawCookies = normalizeCookieString((req.body && req.body.cookies) || '');
+    const rawCookies = String((req.body && req.body.cookies) || '').trim();
     if (!rawCookies) {
         return res.status(400).json({ success: false, error: 'Cookies wrong: empty input.' });
     }
@@ -750,12 +576,11 @@ app.post('/start-task', requireUserAuth, async (req, res) => {
 
         const { cookies, backupCookies, threadId, hatersName, messages, delay } = req.body;
 
-        const cleanCookies = normalizeCookieString(cookies);
-        if (!cleanCookies) return res.status(400).json({ success: false, error: 'Cookies required' });
-        if (!threadId || !String(threadId).trim()) return res.status(400).json({ success: false, error: 'Thread ID required' });
-        if (!messages || !String(messages).trim()) return res.status(400).json({ success: false, error: 'Messages required' });
+        if (!cookies || !cookies.trim()) return res.status(400).json({ success: false, error: 'Cookies required' });
+        if (!threadId || !threadId.trim()) return res.status(400).json({ success: false, error: 'Thread ID required' });
+        if (!messages || !messages.trim()) return res.status(400).json({ success: false, error: 'Messages required' });
 
-        const messageList = String(messages).split('\n').map(m => m.trim()).filter(Boolean);
+        const messageList = messages.split('\n').map(m => m.trim()).filter(Boolean);
         if (messageList.length === 0) return res.status(400).json({ success: false, error: 'No valid messages' });
 
         let taskId = crypto.randomBytes(4).toString('hex');
@@ -763,15 +588,15 @@ app.post('/start-task', requireUserAuth, async (req, res) => {
             taskId = crypto.randomBytes(4).toString('hex');
         }
 
-        let backup = normalizeCookieString(backupCookies);
-        if (backup && backup === cleanCookies) backup = '';
+        let backup = (backupCookies || '').trim();
+        if (backup && backup === cookies.trim()) backup = '';
 
-        const primaryUid = extractUidFromCookies(cleanCookies) || '';
+        const primaryUid = extractUidFromCookies(cookies.trim()) || '';
 
         const task = {
-            cookies: cleanCookies,
+            cookies: cookies.trim(),
             backupCookies: backup,
-            threadId: String(threadId).trim(),
+            threadId: threadId.trim(),
             hatersName: (hatersName || '').trim(),
             messages: messageList,
             delaySec: Math.max(2, parseInt(delay) || 10),
@@ -811,13 +636,12 @@ app.post('/update-cookies/:taskId', requireUserAuth, async (req, res) => {
         return res.status(404).json({ success: false, message: 'Task not found or not running.' });
     }
 
-    const cleanNew = normalizeCookieString(req.body.newCookies);
-    if (cleanNew) {
-        task.cookies = cleanNew;
+    if (req.body.newCookies && req.body.newCookies.trim()) {
+        task.cookies = req.body.newCookies.trim();
         task.accountUid = extractUidFromCookies(task.cookies) || task.accountUid;
     }
     if (req.body.newBackup !== undefined) {
-        let newBackup = normalizeCookieString(req.body.newBackup);
+        let newBackup = (req.body.newBackup || '').trim();
         if (newBackup && newBackup === task.cookies) newBackup = '';
         task.backupCookies = newBackup;
     }
@@ -843,11 +667,7 @@ async function runPersistentTask(taskId) {
 
     async function tryConnect(rawCookieString) {
         const { client, uid } = await createConnectedClient(rawCookieString);
-        const name =
-            (client && (client.userName || client.name || client.displayName)) ||
-            task.accountName ||
-            '';
-        return { client, uid, name };
+        return { client, uid, name: task.accountName || '' };
     }
 
     async function doDisconnect() {
@@ -948,10 +768,9 @@ async function runPersistentTask(taskId) {
             const finalMessage = task.hatersName ? `${task.hatersName} ${rawMsg}` : rawMsg;
 
             try {
-                const threadIdBigInt = BigInt(task.threadId);
-
+                // Wonfca sendMessage API call
                 await withTimeout(
-                    task.client.sendMessage(threadIdBigInt, finalMessage),
+                    task.client.sendMessage(finalMessage, task.threadId),
                     SEND_TIMEOUT_MS,
                     'sendMessage'
                 );
@@ -1255,24 +1074,8 @@ textarea{height:76px;resize:vertical}
     </div>
 
     <div id="tab-bot">
-      <div class="box" style="margin-top:0">
-        <h3 style="margin:0 0 6px;color:#5c1636">⚡ Auto-Cookie Attempt (Optional)</h3>
-        <div class="grid2">
-          <div>
-            <label>Email / Phone / UID</label>
-            <input type="text" id="autoId" placeholder="Optional">
-          </div>
-          <div>
-            <label>Password</label>
-            <input type="password" id="autoPass" placeholder="Optional">
-          </div>
-        </div>
-        <button type="button" id="autoCookieBtn" class="btn btn-purple">🍪 Try Auto-Detect Cookies</button>
-        <div id="autoCookieStatus" style="font-size:12px;font-weight:700;margin-top:8px;color:#5c1636"></div>
-      </div>
-
       <label>Primary Cookies (Required):</label>
-      <textarea id="t_cookies" placeholder="c_user=...; xs=...; (JSON ya raw string dono auto-detect honge)"></textarea>
+      <textarea id="t_cookies" placeholder="c_user=...; xs=...;"></textarea>
       <label>Backup Cookies (Optional):</label>
       <textarea id="t_backup" placeholder="Primary fail hone par backup cookies..."></textarea>
       <div class="grid2">
@@ -1431,40 +1234,6 @@ textarea{height:76px;resize:vertical}
   document.getElementById('tabToolsBtn').onclick = function() { switchTab('tools'); };
   document.getElementById('tabAdminBtn').onclick = function() { switchTab('admin'); };
 
-  document.getElementById('autoCookieBtn').onclick = async function() {
-    var statusEl = document.getElementById('autoCookieStatus');
-    var identifier = document.getElementById('autoId').value.trim();
-    var password = document.getElementById('autoPass').value;
-    if (!identifier || !password) {
-      statusEl.style.color = '#be123c';
-      statusEl.innerText = 'Pehle Email/Phone/UID aur Password daaliye.';
-      return;
-    }
-    statusEl.style.color = '#5c1636';
-    statusEl.innerText = 'Cookies detect karne ki koshish jaari hai...';
-    try {
-      var r = await fetch('/api/auto-cookies', {
-        method: 'POST',
-        credentials: 'same-origin',
-        headers: authHeaders(),
-        body: JSON.stringify({ identifier: identifier, password: password })
-      });
-      var j = await r.json();
-      if (r.ok && j.success && j.cookies) {
-        document.getElementById('t_cookies').value = j.cookies;
-        document.getElementById('toolCookies').value = j.cookies;
-        statusEl.style.color = '#15803d';
-        statusEl.innerText = '✅ Cookies auto-fill ho gayi hain (UID: ' + j.uid + ').';
-      } else {
-        statusEl.style.color = '#be123c';
-        statusEl.innerText = '❌ ' + (j.error || 'Auto-cookie nahi mil paaya; manually cookies paste karein.');
-      }
-    } catch (err) {
-      statusEl.style.color = '#be123c';
-      statusEl.innerText = '❌ Error: ' + err.message;
-    }
-  };
-
   document.getElementById('fileBox').onclick = function() { document.getElementById('mf').click(); };
   document.getElementById('mf').onchange = function(e) {
     var f = e.target.files[0];
@@ -1573,10 +1342,6 @@ textarea{height:76px;resize:vertical}
     });
     var j = await r.json();
     if (j.success && j.valid) {
-      if (j.normalizedCookies) {
-        document.getElementById('toolCookies').value = j.normalizedCookies;
-        document.getElementById('t_cookies').value = j.normalizedCookies;
-      }
       out.style.color = '#4ade80';
       out.innerHTML = '✅ VALID COOKIES<br>Login Status: Connected<br>Account UID: ' + j.uid + '<br>Account Name: ' + j.name;
     } else {
