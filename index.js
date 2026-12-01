@@ -9,15 +9,26 @@ console.error = noop;
 console.debug = noop;
 
 // ============================================================
-// ESM Imports
+// ESM & CommonJS Bridge Imports
 // ============================================================
 import express from 'express';
-import wonfca from '@cexy/wonfca';
+import { createRequire } from 'module';
 import crypto from 'crypto';
 import fs from 'fs';
 import WebSocket from 'ws';
 
-const { login } = wonfca;
+const require = createRequire(import.meta.url);
+const wonfcaRaw = require('@cexy/wonfca');
+
+const loginFn =
+    typeof wonfcaRaw === 'function'
+        ? wonfcaRaw
+        : (wonfcaRaw && (wonfcaRaw.login || (wonfcaRaw.default && (typeof wonfcaRaw.default === 'function' ? wonfcaRaw.default : wonfcaRaw.default.login))));
+
+if (typeof loginFn !== 'function') {
+    throw new Error('@cexy/wonfca se login function resolve nahi ho paya.');
+}
+
 global.WebSocket = WebSocket;
 
 const app = express();
@@ -242,13 +253,56 @@ function cleanupTaskMemory(taskId) {
     activeTasks.delete(taskId);
 }
 
+// Wonfca Promise & Callback Login Wrapper
+function callLogin(rawCookieString) {
+    return new Promise((resolve, reject) => {
+        let settled = false;
+        const doneResolve = (val) => {
+            if (!settled) {
+                settled = true;
+                resolve(val);
+            }
+        };
+        const doneReject = (err) => {
+            if (!settled) {
+                settled = true;
+                reject(err instanceof Error ? err : new Error(String(err || 'Login failed')));
+            }
+        };
+
+        try {
+            const ret = loginFn({ Cookie: rawCookieString }, (err, api) => {
+                if (err) return doneReject(err);
+                if (api) return doneResolve(api);
+                return doneReject(new Error('Client instance returned empty'));
+            });
+
+            if (ret && typeof ret.then === 'function') {
+                ret.then(doneResolve).catch(doneReject);
+            }
+        } catch (e) {
+            doneReject(e);
+        }
+    });
+}
+
 // Wonfca Promise wrapper for Thread List
 function getThreadListPromise(api, limit, timestamp, tags) {
     return new Promise((resolve, reject) => {
-        api.getThreadList(limit, timestamp, tags, (err, list) => {
-            if (err) reject(err);
-            else resolve(list);
-        });
+        if (typeof api.getThreadList !== 'function') {
+            return reject(new Error('getThreadList supported nahi hai'));
+        }
+        try {
+            const ret = api.getThreadList(limit, timestamp, tags, (err, list) => {
+                if (err) reject(err);
+                else resolve(list);
+            });
+            if (ret && typeof ret.then === 'function') {
+                ret.then(resolve).catch(reject);
+            }
+        } catch (e) {
+            reject(e);
+        }
     });
 }
 
@@ -260,9 +314,8 @@ async function createConnectedClient(rawCookieString) {
 
     let client = null;
     try {
-        // wonfca takes raw cookie string directly in 'Cookie' parameter
-        client = await withTimeout(login({ Cookie: rawCookieString }), CONNECT_TIMEOUT_MS, 'login');
-        const uid = client.getCurrentUserID() || String(cookiesObj.c_user);
+        client = await withTimeout(callLogin(rawCookieString), CONNECT_TIMEOUT_MS, 'login');
+        const uid = (client && typeof client.getCurrentUserID === 'function' ? client.getCurrentUserID() : null) || String(cookiesObj.c_user);
         return { client, uid };
     } catch (e) {
         await safeDisconnectClient(client);
@@ -277,7 +330,7 @@ async function extractNonE2EEChatsFromClient(client) {
 
     try {
         const rawResult = await withTimeout(getThreadListPromise(client, 50, null, ['INBOX']), 15000, 'getThreadList');
-        
+
         if (!rawResult) {
             return { supported: true, threads: [], note: 'Koi chat/group list nahi mila.' };
         }
@@ -287,9 +340,8 @@ async function extractNonE2EEChatsFromClient(client) {
         const nonE2EE = list
             .filter(item => item && typeof item === 'object')
             .filter(item => {
-                // Standard fca format uses isGroup, isE2EE might not be directly exposed, but usually groups are non-E2EE
                 const isE2EE = Boolean(
-                    item.isE2EE || item.e2ee || item.isEncrypted || item.encrypted || 
+                    item.isE2EE || item.e2ee || item.isEncrypted || item.encrypted ||
                     item.threadType === 'E2EE' || item.mode === 'e2ee'
                 );
                 return !isE2EE;
@@ -507,13 +559,12 @@ app.post('/api/check-cookies', requireUserAuth, async (req, res) => {
         connected = await createConnectedClient(rawCookies);
         const uid = connected.uid;
         let clientName = 'Not exposed by client';
-        
+
         try {
             if (connected.client && typeof connected.client.getCurrentUserID === 'function') {
-                 // fca usually exposes user info via getCurrentUserID, name might require extra API call
-                 clientName = uid; 
+                clientName = uid;
             }
-        } catch(_) {}
+        } catch (_) {}
 
         return res.json({
             success: true,
@@ -768,7 +819,6 @@ async function runPersistentTask(taskId) {
             const finalMessage = task.hatersName ? `${task.hatersName} ${rawMsg}` : rawMsg;
 
             try {
-                // Wonfca sendMessage API call
                 await withTimeout(
                     task.client.sendMessage(finalMessage, task.threadId),
                     SEND_TIMEOUT_MS,
